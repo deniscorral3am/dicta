@@ -4,6 +4,14 @@ import SwiftUI
 import AVFoundation
 import ApplicationServices
 
+/// Lo que comparte el hilo del tap con el principal. `port` se fija ANTES de arrancar el hilo y no cambia;
+/// `handler` es inmutable. Así el hilo del tap nunca lee estado de App (sin carreras).
+final class KeyTap {
+    var port: CFMachPort?
+    let handler: (CGEventType, Int64, CGEventFlags) -> Void
+    init(_ h: @escaping (CGEventType, Int64, CGEventFlags) -> Void) { handler = h }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     enum St { case idle, holding, tapWait, handsFree }
     var st: St = .idle
@@ -21,7 +29,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let history = History()
     let dl = Downloader()
     var statusItem: NSStatusItem!
-    var tap: CFMachPort?
+    var tapBox: KeyTap?
+    var tap: CFMachPort? { tapBox?.port }
+    var tapRetry: Timer?
+    var tapRetries = 0
     var settingsWindow: NSWindow?
     var liveTimer: Timer?
 
@@ -56,6 +67,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         rec.onLevel = { [weak self] l in DispatchQueue.main.async { self?.overlay.view.push(l) } }
         rec.prewarm()
+        // El micro arranca en segundo plano: si falla, llega aquí (hilo principal) y se vuelve a reposo.
+        rec.onError = { [weak self] msg in
+            guard let s = self else { return }
+            if s.st != .idle { s.cancel(silent: true) }
+            s.overlay.flash(msg, seconds: 2.5)
+        }
+        // Límite de duración alcanzado: se transcribe lo grabado como si hubieras soltado la tecla.
+        rec.onLimit = { [weak self] in
+            guard let s = self, s.st != .idle else { return }
+            s.finish()
+        }
         server.onChange = { [weak self] _ in self?.refreshLive(); self?.buildMenu() }
         dl.onFinished = { [weak self] f in
             guard let s = self else { return }
@@ -82,7 +104,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged), name: UserDefaults.didChangeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.keyIsDown = false
-            if let t = self?.tap { CGEvent.tapEnable(tap: t, enable: true) }
+            self?.checkTap()
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.accessibility.api"), object: nil, queue: .main) { [weak self] _ in
+            self?.accessibilityChanged()
         }
         settingsChanged()
         refreshLive()
@@ -123,57 +148,124 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Tecla
 
+    /// Instala el tap del teclado. Idempotente: si ya hay uno vivo no crea otro (ni otro hilo).
     func installTap() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard tapBox == nil else { return }
+        let box = KeyTap { [weak self] type, kc, flags in self?.handle(type, kc, flags) }
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+        // El callback NO toca nada de App: solo lee el evento y lo manda al hilo principal.
         let cb: CGEventTapCallBack = { _, type, event, refcon in
-            let me = Unmanaged<App>.fromOpaque(refcon!).takeUnretainedValue()
+            guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+            let box = Unmanaged<KeyTap>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                // se re-habilita desde su propio hilo; `port` es inmutable una vez arrancado el hilo
+                if let t = box.port { CGEvent.tapEnable(tap: t, enable: true) }
                 return Unmanaged.passUnretained(event)
             }
+            // nuestro propio ⌘V sintético: no es el usuario
+            if event.getIntegerValueField(.eventSourceUserData) == dictaSyntheticMark { return Unmanaged.passUnretained(event) }
             // Solo ESCUCHA (listenOnly) y todo el trabajo va al hilo principal en diferido:
             // el teclado del Mac nunca espera a Dicta, aunque Dicta se quede pillada.
             let kc = event.getIntegerValueField(.keyboardEventKeycode)
             let f = event.flags
-            DispatchQueue.main.async {
-                if type == .flagsChanged {
-                    switch (me.hotkey, kc) {
-                    case ("fn", 63): me.key(f.contains(.maskSecondaryFn))
-                    case ("ropt", 61): me.key(f.contains(.maskAlternate))
-                    case ("rcmd", 54): me.key(f.contains(.maskCommand))
-                    case ("rctrl", 62): me.key(f.contains(.maskControl))
-                    default:
-                        // otra modificadora mientras mantienes = es un atajo, no un dictado
-                        if me.st == .holding && me.hotkey != "fn" { me.cancel(silent: true) }
-                    }
-                } else if type == .keyDown {
-                    if kc == 53, me.st != .idle { me.cancel(); return }                     // Esc
-                    if me.st == .holding || me.st == .tapWait { me.cancel(silent: true) }   // Fn+tecla = atajo
-                }
-            }
+            let handler = box.handler
+            DispatchQueue.main.async { handler(type, kc, f) }
             return Unmanaged.passUnretained(event)
         }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                         eventsOfInterest: CGEventMask(mask), callback: cb,
-                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+                                        userInfo: Unmanaged.passUnretained(box).toOpaque()) else {
             refreshLive(); buildMenu()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.installTap() }
+            scheduleTapRetry()
             return
         }
-        tap = t
+        box.port = t           // antes de arrancar el hilo: Thread.start publica el valor al otro hilo
+        tapBox = box
+        tapRetry?.invalidate(); tapRetry = nil
         // El tap vive en su propio hilo: si el principal se atasca, el teclado sigue fluyendo.
+        // El hilo retiene `box` hasta que el run loop termina (al invalidar el puerto se queda sin fuentes y sale),
+        // así el callback nunca usa memoria liberada.
         let th = Thread {
             let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
             CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
             CGEvent.tapEnable(tap: t, enable: true)
             CFRunLoopRun()
+            withExtendedLifetime(box) {}
         }
         th.name = "dicta.keytap"; th.qualityOfService = .userInteractive
         th.start()
         refreshLive(); buildMenu()
     }
 
+    /// Quita el tap (p. ej. si se revoca Accesibilidad en caliente). El hilo del tap termina solo.
+    func removeTap() {
+        guard let box = tapBox else { return }
+        tapBox = nil
+        if let t = box.port {
+            CGEvent.tapEnable(tap: t, enable: false)
+            CFMachPortInvalidate(t)
+        }
+        if st != .idle { cancel(silent: true) }
+        keyIsDown = false
+        refreshLive(); buildMenu()
+    }
+
+    /// Un único reintento pendiente a la vez (nunca taps ni hilos duplicados). Cada vez más espaciado:
+    /// el aviso de Accesibilidad (abajo) lo instala al momento cuando concedes el permiso.
+    private func scheduleTapRetry() {
+        guard tapRetry == nil else { return }
+        let delay = min(30, 1.5 * pow(2, Double(min(tapRetries, 5))))
+        tapRetries += 1
+        tapRetry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.tapRetry = nil
+            self?.installTap()
+        }
+    }
+
+    /// Cambios en la lista de Accesibilidad (sin sondear): reinstala o quita el tap.
+    private func accessibilityChanged() {
+        // AXIsProcessTrusted tarda un instante en reflejar el cambio
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let s = self else { return }
+            if AXIsProcessTrusted() {
+                s.tapRetries = 0
+                if s.tapBox == nil { s.tapRetry?.invalidate(); s.tapRetry = nil; s.installTap() }
+            } else {
+                s.removeTap()
+                s.scheduleTapRetry()
+            }
+        }
+    }
+
+    /// Comprueba que el tap sigue vivo (al despertar el Mac, etc.).
+    private func checkTap() {
+        guard let box = tapBox, let t = box.port else { installTap(); return }
+        if !CFMachPortIsValid(t) { removeTap(); installTap(); return }
+        if !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) }
+    }
+
+    private func handle(_ type: CGEventType, _ kc: Int64, _ f: CGEventFlags) {
+        if type == .flagsChanged {
+            switch (hotkey, kc) {
+            case ("fn", 63): key(f.contains(.maskSecondaryFn))
+            case ("ropt", 61): key(f.contains(.maskAlternate))
+            case ("rcmd", 54): key(f.contains(.maskCommand))
+            case ("rctrl", 62): key(f.contains(.maskControl))
+            default:
+                // otra modificadora mientras mantienes = es un atajo, no un dictado
+                if st == .holding && hotkey != "fn" { cancel(silent: true) }
+            }
+        } else if type == .keyDown {
+            if kc == 53, st != .idle { cancel(); return }                     // Esc
+            if st == .holding || st == .tapWait { cancel(silent: true) }      // Fn+tecla = atajo
+        }
+    }
+
     func key(_ down: Bool) {
+        // Dos "pulsada" seguidas = se perdió la suelta (p. ej. con entrada segura activa el sistema
+        // no nos la manda). Se trata como pulsación nueva para que la tecla no se quede "muerta".
+        if down && keyIsDown && st == .idle { keyIsDown = false }
         if down == keyIsDown { return }
         keyIsDown = down
         guard enabled else { return }
@@ -225,8 +317,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func startRecording() -> Bool {
         if !server.ready { server.start() }       // carga el modelo mientras hablas
+        // No bloquea: comprueba permiso y micro al momento y abre el micro en segundo plano
+        // (los fallos de arranque llegan después por rec.onError).
         do { try rec.start() } catch {
-            overlay.flash("Sin micrófono", seconds: 2)
+            overlay.flash(error.localizedDescription, seconds: 2.5)
             return false
         }
         playSound("Tink")
@@ -258,7 +352,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             setIcon(); return
         }
         let audio = trimAndNormalize(raw, peak: peak)
-        let before = textBeforeCursor()              // qué hay antes del cursor, para espacios y mayúsculas
+        // Qué hay antes del cursor (para espacios y mayúsculas). Son llamadas de Accesibilidad a otra app,
+        // que puede estar colgada: van fuera del hilo principal, en paralelo a la transcripción.
+        var before: String?
+        let beforeGroup = DispatchGroup()
+        beforeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let b = textBeforeCursor()
+            DispatchQueue.main.async { before = b; beforeGroup.leave() }
+        }
         busy += 1
         overlay.show(.working); setIcon()
         let lang = D.string(forKey: K.language) ?? "es"
@@ -270,21 +372,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let s = self else { return }
             guard ok else { s.done(error: true); return }
             s.server.transcribe(wav, language: lang, prompt: prompt) { res in
-                DispatchQueue.main.async {
+                beforeGroup.notify(queue: .main) {
                     switch res {
                     case .success(let txt):
                         let ms = Int(Date().timeIntervalSince(t0) * 1000)
                         let text = smartJoin(clean(txt), before: before)
                         s.live.lastMs = ms
+                        var warned = false
                         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             s.lastText = text
-                            paste(text)
+                            if paste(text) == .secureField {
+                                s.overlay.flash("Campo de contraseña: no pego. Lo tienes copiado", seconds: 2.5)
+                                warned = true
+                            }
                             s.history.add(Entry(date: Date(), text: text.trimmingCharacters(in: .whitespaces), secs: secs, ms: ms))
                             D.set(D.integer(forKey: K.words) + text.split(whereSeparator: { $0.isWhitespace }).count, forKey: K.words)
                             D.set(D.integer(forKey: K.count) + 1, forKey: K.count)
                             D.set(D.double(forKey: K.secs) + secs, forKey: K.secs)
                         }
-                        s.done(error: false)
+                        s.done(error: false, keepMessage: warned)
                     case .failure:
                         s.done(error: true)
                     }
@@ -293,10 +399,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func done(error: Bool) {
+    private func done(error: Bool, keepMessage: Bool = false) {
         busy -= 1
         if error { overlay.flash("No se pudo transcribir", seconds: 2) }
-        else if busy == 0 && st == .idle { overlay.hide() }
+        else if busy == 0 && st == .idle && !keepMessage { overlay.hide() }
         setIcon(); buildMenu()
     }
 
@@ -391,9 +497,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
         refreshLive()
-        liveTimer?.invalidate()
-        liveTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refreshLive() }
+        updateLiveTimer()
     }
+
+    /// El refresco de estado (permisos, RAM del motor) solo corre mientras los ajustes se ven en pantalla.
+    private func updateLiveTimer() {
+        let visible = settingsWindow.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
+        if visible {
+            guard liveTimer == nil else { return }
+            refreshLive()
+            let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in self?.refreshLive() }
+            t.tolerance = 0.5
+            RunLoop.main.add(t, forMode: .common)
+            liveTimer = t
+        } else {
+            liveTimer?.invalidate(); liveTimer = nil
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateLiveTimer() }
+    func windowDidMiniaturize(_ notification: Notification) { updateLiveTimer() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateLiveTimer() }
 
     func windowWillClose(_ notification: Notification) {
         liveTimer?.invalidate(); liveTimer = nil

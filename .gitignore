@@ -2,5 +2,12 @@ build/
 build-cache/
 src-v1/
 *.zip
+*.part
+*.bin
+*.icns
+*.iconset/
 .DS_Store
+.build/
+*.xcuserstate
+.env
 paquete/

@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import IOKit
 
 let accent = LinearGradient(colors: [Color(red: 0.42, green: 0.36, blue: 1.0), Color(red: 0.85, green: 0.35, blue: 0.95)],
                             startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -82,18 +83,54 @@ struct StatusLine: View {
     let detail: String
     var action: String? = nil
     var run: (() -> Void)? = nil
+    var waiting = false                    // amarillo: no es un fallo, solo está en camino
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(ok ? .green : .orange).font(.system(size: 17))
+            Image(systemName: ok ? "checkmark.circle.fill" : (waiting ? "clock.fill" : "exclamationmark.circle.fill"))
+                .foregroundStyle(ok ? .green : (waiting ? .yellow : .orange)).font(.system(size: 17))
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 13, weight: .medium))
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             if !ok, let a = action, let r = run { Button(a, action: r).controlSize(.small) }
         }
     }
+}
+
+struct Tip: View {
+    let icon: String
+    let text: String
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon).foregroundStyle(.orange).font(.system(size: 12)).padding(.top, 1)
+            Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.08)))
+    }
+}
+
+func openPrivacyPane(_ pane: String) {
+    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+}
+
+/// ¿Hay un teclado con tecla Fn (el del portátil o uno de Apple)? Lee el registro de IOKit: sin permisos y sin sondeo.
+func hasFnKeyboard() -> Bool {
+    var it: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it) == KERN_SUCCESS else { return true }
+    defer { IOObjectRelease(it) }
+    var sawKeyboard = false
+    while case let dev = IOIteratorNext(it), dev != 0 {
+        defer { IOObjectRelease(dev) }
+        func num(_ k: String) -> Int? { (IORegistryEntryCreateCFProperty(dev, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.intValue }
+        func str(_ k: String) -> String { (IORegistryEntryCreateCFProperty(dev, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String) ?? "" }
+        guard num("PrimaryUsagePage") == 1, num("PrimaryUsage") == 6 else { continue }
+        sawKeyboard = true
+        if num("Built-In") == 1 || num("VendorID") == 0x05AC || str("Transport") == "SPI" || str("Transport") == "FIFO" { return true }
+    }
+    return !sawKeyboard          // si no vemos ningún teclado, no molestamos con el aviso
 }
 
 struct Stat: View {
@@ -188,7 +225,7 @@ struct SettingsView: View {
 
     @ViewBuilder var content: some View {
         switch tab {
-        case .inicio: InicioTab(app: app, live: live)
+        case .inicio: InicioTab(app: app, live: live, dl: dl)
         case .atajo: AtajoTab()
         case .burbuja: BurbujaTab(app: app)
         case .voz: VozTab(app: app, live: live, dl: dl)
@@ -205,11 +242,18 @@ struct SettingsView: View {
 struct InicioTab: View {
     let app: App
     @ObservedObject var live: Live
+    @ObservedObject var dl: Downloader
     @AppStorage(K.enabled) var enabled = true
     @AppStorage(K.words) var words = 0
     @AppStorage(K.count) var count = 0
     @AppStorage(K.secs) var secs = 0.0
     @AppStorage(K.hotkey) var hotkey = "fn"
+    @AppStorage(K.model) var model = "ggml-large-v3-turbo-q5_0.bin"
+    @State var fnKeyboard = true
+    @State var micState = AVCaptureDevice.authorizationStatus(for: .audio)
+    @State var hasMic = true
+    @State var trusted = AXIsProcessTrusted()
+    @State var axClicked = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -219,7 +263,7 @@ struct InicioTab: View {
                     Image(systemName: enabled ? "mic.fill" : "mic.slash.fill").font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(enabled ? "Dicta está activado" : "Dicta está desactivado").font(.system(size: 17, weight: .semibold))
+                    Text(headline).font(.system(size: 17, weight: .semibold))
                     Text(enabled ? "Mantén \(hotkeyName(hotkey)), habla y suelta. Doble toque = manos libres."
                                  : "Actívalo para dictar con \(hotkeyName(hotkey)).")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
@@ -231,27 +275,130 @@ struct InicioTab: View {
             .padding(18)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.primary.opacity(0.045)))
 
+            Card(title: allOK ? "Todo listo" : "Antes de empezar",
+                 subtitle: allOK ? nil : "Completa lo que está en naranja. Se actualiza solo al volver aquí.") {
+                // 1. Accesibilidad
+                StatusLine(ok: live.ax, title: "Accesibilidad", detail: axDetail,
+                           action: "Abrir ajustes") { axClicked = true; app.openAX() }
+                if !live.ax && (trusted || axClicked) {
+                    Tip(icon: "arrow.triangle.2.circlepath",
+                        text: "¿Ya está activado y no funciona? En Accesibilidad selecciona Dicta, quítala con «−», vuelve a añadirla con «+» y abre Dicta de nuevo.")
+                    HStack {
+                        Spacer()
+                        Button("Mostrar Dicta en el Finder") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+                            .controlSize(.small)
+                    }
+                }
+                Divider()
+                // 2. Micrófono
+                StatusLine(ok: micOK, title: "Micrófono", detail: micDetail,
+                           action: micState == .notDetermined ? "Dar permiso" : "Abrir ajustes") {
+                    if micState == .notDetermined {
+                        AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { refresh() } }
+                    } else { openPrivacyPane("Privacy_Microphone") }
+                }
+                Divider()
+                // 3. Modelo de voz
+                if let p = dl.progress[model] ?? dl.progress.values.first {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.yellow).font(.system(size: 17))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Modelo de voz").font(.system(size: 13, weight: .medium))
+                            ProgressView(value: p)
+                        }
+                        Text("\(Int(p * 100)) %").font(.system(size: 11)).monospacedDigit().frame(width: 36)
+                    }
+                } else {
+                    StatusLine(ok: modelOK, title: "Modelo de voz", detail: modelDetail, action: "Descargar") {
+                        if let m = knownModels.first(where: { $0.file == model }) ?? knownModels.first { dl.start(m) }
+                    }
+                }
+                Divider()
+                // 4. Motor
+                StatusLine(ok: engineOK, title: "Motor de voz", detail: engineDetail,
+                           action: engineAction, run: engineRun, waiting: engineWaiting)
+                Divider()
+                // 5. Tecla
+                StatusLine(ok: live.fnOK || hotkey != "fn", title: "Tecla Fn libre", detail: "Que Fn no abra los emojis ni el dictado de Apple",
+                           action: "Arreglar") { fixFnUsage(); app.refreshLive() }
+                if hotkey == "fn" && !fnKeyboard {
+                    Tip(icon: "keyboard",
+                        text: "Parece que tu teclado no tiene tecla Fn. Usa ⌥ Opción derecha para dictar.")
+                    HStack {
+                        Spacer()
+                        Button("Usar ⌥ derecha") { hotkey = "ropt" }.controlSize(.small)
+                    }
+                }
+            }
+
             HStack(spacing: 12) {
                 Stat(value: "\(words)", label: "palabras dictadas")
                 Stat(value: "\(count)", label: "dictados")
                 Stat(value: savedTime, label: "tiempo ahorrado")
                 Stat(value: live.lastMs > 0 ? String(format: "%.1f s", Double(live.lastMs) / 1000) : "—", label: "último en transcribir")
             }
-
-            Card(title: "Comprobación") {
-                StatusLine(ok: live.ax, title: "Accesibilidad", detail: "Para detectar la tecla y escribir el texto",
-                           action: "Dar permiso") { app.openAX() }
-                Divider()
-                StatusLine(ok: live.mic, title: "Micrófono", detail: "Solo escucha mientras dictas",
-                           action: "Dar permiso") { app.openMic() }
-                Divider()
-                StatusLine(ok: live.ready, title: "Motor de voz", detail: live.ready ? "Cargado · \(live.ramMB) MB de memoria" : live.server,
-                           action: "Arrancar") { app.server.start() }
-                Divider()
-                StatusLine(ok: live.fnOK || hotkey != "fn", title: "Tecla Fn libre", detail: "Que Fn no abra los emojis ni el dictado de Apple",
-                           action: "Arreglar") { fixFnUsage(); app.refreshLive() }
-            }
         }
+        .onAppear { refresh(); fnKeyboard = hasFnKeyboard() }
+        // al volver de Ajustes del Sistema (sin sondeo: solo cuando Dicta vuelve al frente)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh(); fnKeyboard = hasFnKeyboard()
+        }
+        .onChange(of: live.ax) { _ in trusted = AXIsProcessTrusted() }
+        .onChange(of: live.mic) { _ in micState = AVCaptureDevice.authorizationStatus(for: .audio) }
+    }
+
+    func refresh() {
+        trusted = AXIsProcessTrusted()
+        micState = AVCaptureDevice.authorizationStatus(for: .audio)
+        hasMic = defaultInputDevice() != 0
+        app.refreshLive()
+    }
+
+    var headline: String {
+        if !enabled { return "Dicta está desactivado" }
+        return allOK ? "Dicta está listo" : "Dicta casi está listo"
+    }
+    var allOK: Bool { live.ax && micOK && modelOK && serverBinary() != nil && (live.fnOK || hotkey != "fn") }
+
+    var axDetail: String {
+        if live.ax { return "Detecta la tecla y escribe el texto" }
+        if trusted { return "Activado, pero no responde: reabre Dicta" }
+        return "Actívalo para Dicta en Ajustes del Sistema"
+    }
+
+    var micOK: Bool { micState == .authorized && hasMic }
+    var micDetail: String {
+        switch micState {
+        case .authorized: return hasMic ? "Solo se abre mientras dictas" : "No hay ningún micrófono conectado"
+        case .notDetermined: return "Dicta necesita oírte"
+        default: return "Denegado: actívalo para Dicta en Ajustes del Sistema"
+        }
+    }
+
+    var modelOK: Bool { currentModelPath() != nil }
+    var modelDetail: String {
+        if let p = currentModelPath() { return (p as NSString).lastPathComponent }
+        if let e = dl.errors[model] ?? dl.errors.values.first { return e }
+        return "Falta descargarlo (una sola vez)"
+    }
+
+    var engineOK: Bool { live.ready || (serverBinary() != nil && modelOK && !engineFailed && !engineWaiting) }
+    var engineFailed: Bool { if case .failed = app.server.state { return true }; return false }
+    var engineWaiting: Bool { app.server.state == .loading }
+    var engineDetail: String {
+        if serverBinary() == nil { return "Falta whisper-server. En Terminal: brew install whisper-cpp" }
+        if live.ready { return "Cargado · \(live.ramMB) MB de memoria" }
+        return live.server
+    }
+    var engineAction: String? {
+        if serverBinary() == nil { return "Copiar comando" }
+        return modelOK ? "Arrancar" : nil
+    }
+    var engineRun: (() -> Void)? {
+        if serverBinary() == nil {
+            return { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("brew install whisper-cpp", forType: .string) }
+        }
+        return { app.server.start(); app.refreshLive() }
     }
 
     var savedTime: String {
@@ -412,6 +559,7 @@ struct VozTab: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(m.name).font(.system(size: 13, weight: .medium))
                             Text(m.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                            if let e = dl.errors[m.file] { Text(e).font(.system(size: 11)).foregroundStyle(.orange) }
                         }
                         Spacer()
                         if let p = dl.progress[m.file] {
@@ -516,11 +664,24 @@ struct HistorialTab: View {
     @ObservedObject var history: History
     @State var q = ""
     @State var copied: UUID?
+    @AppStorage(K.saveHistory) var save = true
+    @AppStorage(K.historyDays) var days = 90
 
     var filtered: [Entry] { q.isEmpty ? history.items : history.items.filter { $0.text.localizedCaseInsensitiveContains(q) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Card {
+                Row(title: "Guardar historial", detail: "Solo en tu Mac. Si lo apagas, no se guarda nada de lo que dictas") {
+                    Toggle("", isOn: $save).toggleStyle(.switch).labelsHidden()
+                }
+                Divider()
+                Row(title: "Borrar tras") {
+                    Picker("", selection: $days) {
+                        Text("7 días").tag(7); Text("30 días").tag(30); Text("90 días").tag(90); Text("Nunca").tag(0)
+                    }.labelsHidden().frame(width: 110)
+                }.disabled(!save).opacity(save ? 1 : 0.5)
+            }
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Buscar en lo que has dictado", text: $q).textFieldStyle(.plain)
@@ -598,11 +759,14 @@ struct SistemaTab: View {
 
 final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
     @Published var progress: [String: Double] = [:]
+    @Published var errors: [String: String] = [:]          // error de la última descarga, por archivo
     private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     var onFinished: ((String) -> Void)?
 
     func start(_ m: ModelInfo) {
-        guard progress[m.file] == nil, let u = URL(string: m.url) else { return }
+        guard progress[m.file] == nil else { return }
+        guard let u = URL(string: m.url), isTrustedModelURL(u) else { errors[m.file] = "Enlace de descarga no fiable"; return }
+        errors[m.file] = nil
         let t = session.downloadTask(with: u)
         t.taskDescription = m.file
         progress[m.file] = 0
@@ -614,14 +778,21 @@ final class Downloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
     }
     func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard let f = t.taskDescription else { return }
-        let dest = modelsDir.appendingPathComponent(f)
-        try? FileManager.default.removeItem(at: dest)
-        try? FileManager.default.moveItem(at: location, to: dest)
+        // hay que instalarlo aquí mismo: el archivo temporal se borra al salir de este método
+        if let http = t.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            progress[f] = nil; errors[f] = "La descarga falló (error \(http.statusCode))"; return
+        }
+        let err = installDownloadedModel(f, from: location)
         progress[f] = nil
+        if let e = err { errors[f] = e; return }
+        errors[f] = nil
         onFinished?(f)
     }
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if error != nil, let f = task.taskDescription { progress[f] = nil }
+        if let e = error, let f = task.taskDescription {
+            progress[f] = nil
+            if (e as NSError).code != NSURLErrorCancelled { errors[f] = "La descarga falló: revisa tu conexión" }
+        }
     }
 }
 

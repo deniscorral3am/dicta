@@ -45,41 +45,83 @@ func inputDevices() -> [InputDevice] {
 
 // MARK: - Grabación (16 kHz mono, nivel en vivo)
 
+func defaultInputDevice() -> AudioDeviceID {
+    prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, AudioDeviceID(0))
+}
+
+/// Graba del micro a 16 kHz mono.
+///
+/// - Todo lo que toca CoreAudio (crear el motor, arrancarlo, pararlo) va en una cola propia:
+///   con AirPods/Bluetooth arrancar el micro tarda 1-2 s y el hilo principal nunca espera.
+/// - Privacidad: el micro (y el punto naranja) solo está abierto entre `start()` y `stop()`.
+///   `prewarm()` solo crea el motor, NO abre el micro.
+/// - Si cambias de micro en caliente (AVAudioEngineConfigurationChange) sigue grabando con el nuevo.
+/// - Límite de `maxSeconds`: al llegar, cierra el micro y avisa con `onLimit` (el audio se conserva).
 final class Recorder {
+    var onLevel: ((Float) -> Void)?                 // desde el hilo de audio
+    var onError: ((String) -> Void)?                // en el hilo principal, si el micro falla al arrancar
+    var onLimit: (() -> Void)?                      // en el hilo principal, al llegar a maxSeconds
+    var maxSeconds: Double = 300                    // 5 min ≈ 19 MB
+
+    private let q = DispatchQueue(label: "dicta.audio", qos: .userInitiated)
+    private let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+
+    // solo en `q`
     private var engine: AVAudioEngine?
     private var engineUID = ""
-    private var converter: AVAudioConverter?
-    private let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+    private var engineDefault: AudioDeviceID = 0
+    private var stale = false
+    private var ioRunning = false
+
+    // compartido (lock)
+    private let lock = NSLock()
     private var samples: [Float] = []
     private var peak: Float = 0
-    private let lock = NSLock()
-    private(set) var running = false
-    private var stale = false
-    var onLevel: ((Float) -> Void)?
+    private var session = 0
+    private var accepting = false
+
+    var running: Bool { lock.lock(); defer { lock.unlock() }; return accepting }
 
     init() {
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
-            self?.stale = true
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] n in
+            guard let s = self else { return }
+            s.q.async { s.configChanged(n.object as AnyObject?) }
         }
     }
 
-    /// Prepara el motor de audio sin abrir el micro (arranque más rápido al pulsar Fn).
-    func prewarm() { _ = makeEngine() }
+    /// Crea el motor de audio sin abrir el micro (el primer dictado arranca antes). No enciende el punto naranja.
+    func prewarm() { q.async { [weak self] in _ = self?.makeEngine() } }
+
+    // MARK: motor (en q)
 
     private func makeEngine() -> AVAudioEngine {
-        let uid = D.string(forKey: K.mic) ?? ""
-        if let e = engine, !stale, uid == engineUID { return e }
+        var uid = D.string(forKey: K.mic) ?? ""
+        let devs = inputDevices()
+        let chosen = uid.isEmpty ? nil : devs.first(where: { $0.uid == uid })
+        if chosen == nil { uid = "" }                               // el micro elegido no está → el del sistema
+        let def = defaultInputDevice()
+        if let e = engine, !stale, uid == engineUID, (!uid.isEmpty || def == engineDefault) { return e }
+        if let old = engine { old.inputNode.removeTap(onBus: 0); old.stop() }
         let e = AVAudioEngine()
-        if !uid.isEmpty, let dev = inputDevices().first(where: { $0.uid == uid }), let au = e.inputNode.audioUnit {
+        if let dev = chosen, let au = e.inputNode.audioUnit {
             var id = dev.id
             AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
         }
-        engine = e; engineUID = uid; stale = false
+        engine = e; engineUID = uid; engineDefault = def; stale = false
         return e
     }
 
-    func start() throws {
-        lock.lock(); samples.removeAll(keepingCapacity: true); samples.reserveCapacity(16000 * 30); peak = 0; lock.unlock()
+    private func configChanged(_ obj: AnyObject?) {
+        guard let e = engine, obj === e else { return }
+        stale = true
+        lock.lock(); let rec = accepting; let sid = session; lock.unlock()
+        guard rec, ioRunning else { return }
+        // cambio de micro en mitad del dictado: motor nuevo y seguimos grabando
+        e.inputNode.removeTap(onBus: 0); e.stop(); ioRunning = false
+        do { try startIO(sid) } catch { fail(sid, "Se perdió el micrófono") }
+    }
+
+    private func startIO(_ sid: Int) throws {
         var e = makeEngine()
         var fmt = e.inputNode.outputFormat(forBus: 0)
         if fmt.sampleRate == 0 || fmt.channelCount == 0 {          // dispositivo desaparecido → motor nuevo
@@ -88,47 +130,139 @@ final class Recorder {
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
             throw NSError(domain: "Dicta", code: 1, userInfo: [NSLocalizedDescriptionKey: "No encuentro ningún micrófono"])
         }
-        converter = AVAudioConverter(from: fmt, to: target)
+        let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: fmt.sampleRate, channels: 1, interleaved: false)!
+        let manualMix = fmt.commonFormat == .pcmFormatFloat32 && !fmt.isInterleaved
+        guard let conv = AVAudioConverter(from: manualMix ? mono : fmt, to: target) else {
+            throw NSError(domain: "Dicta", code: 2, userInfo: [NSLocalizedDescriptionKey: "Formato de micrófono no compatible"])
+        }
+        conv.downmix = true
+        conv.sampleRateConverterQuality = AVAudioQuality.high.rawValue
         e.inputNode.removeTap(onBus: 0)
-        e.inputNode.installTap(onBus: 0, bufferSize: 512, format: fmt) { [weak self] buf, _ in self?.process(buf) }
+        e.inputNode.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
+            self?.process(buf, sid: sid, conv: conv, mono: manualMix ? mono : nil)
+        }
         e.prepare()
         do { try e.start() } catch {
+            e.inputNode.removeTap(onBus: 0)
             stale = true
             throw error
         }
-        running = true
+        ioRunning = true
     }
 
-    private func process(_ buf: AVAudioPCMBuffer) {
-        guard let conv = converter else { return }
-        let cap = AVAudioFrameCount(Double(buf.frameLength) * 16000 / buf.format.sampleRate) + 64
+    private func stopIO() {
+        guard let e = engine else { return }
+        e.inputNode.removeTap(onBus: 0)
+        if ioRunning || e.isRunning { e.stop() }                  // stop (no pause): libera el micro y apaga el punto naranja
+        ioRunning = false
+    }
+
+    private func fail(_ sid: Int, _ msg: String) {
+        lock.lock(); let current = sid == session; if current { accepting = false }; lock.unlock()
+        stopIO()
+        guard current else { return }
+        DispatchQueue.main.async { [weak self] in self?.onError?(msg) }
+    }
+
+    // MARK: API
+
+    /// Empieza a grabar. No bloquea: el micro se abre en segundo plano.
+    /// Lanza error al momento si no hay permiso o no hay ningún micrófono.
+    func start() throws {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .denied, .restricted:
+            throw NSError(domain: "Dicta", code: 3, userInfo: [NSLocalizedDescriptionKey: "Sin permiso de micrófono"])
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            throw NSError(domain: "Dicta", code: 4, userInfo: [NSLocalizedDescriptionKey: "Permite el micrófono y vuelve a probar"])
+        default: break
+        }
+        if defaultInputDevice() == 0 {
+            throw NSError(domain: "Dicta", code: 1, userInfo: [NSLocalizedDescriptionKey: "No encuentro ningún micrófono"])
+        }
+        lock.lock()
+        session += 1
+        let sid = session
+        samples.removeAll(keepingCapacity: true)
+        if samples.capacity > 16000 * 60 { samples = [] }           // no retener RAM de un dictado muy largo
+        samples.reserveCapacity(16000 * 30)
+        peak = 0
+        accepting = true
+        lock.unlock()
+        q.async { [weak self] in
+            guard let s = self else { return }
+            s.lock.lock(); let current = sid == s.session && s.accepting; s.lock.unlock()
+            guard current else { return }                           // ya se soltó la tecla antes de arrancar
+            s.stopIO()
+            do { try s.startIO(sid) } catch { s.fail(sid, (error as NSError).localizedDescription) }
+            // si se soltó la tecla mientras arrancaba, cerrar ya
+            s.lock.lock(); let still = sid == s.session && s.accepting; s.lock.unlock()
+            if !still { s.stopIO() }
+        }
+    }
+
+    private func process(_ buf: AVAudioPCMBuffer, sid: Int, conv: AVAudioConverter, mono: AVAudioFormat?) {
+        lock.lock(); let ok = accepting && sid == session; lock.unlock()
+        guard ok, buf.frameLength > 0 else { return }
+        var input = buf
+        if let mf = mono, let src = buf.floatChannelData {
+            // mezcla a mono a la frecuencia original (sirve para estéreo y para interfaces de varios canales)
+            let n = Int(buf.frameLength), ch = Int(buf.format.channelCount)
+            guard let m = AVAudioPCMBuffer(pcmFormat: mf, frameCapacity: buf.frameLength), let d = m.floatChannelData?[0] else { return }
+            m.frameLength = buf.frameLength
+            if ch == 1 {
+                d.update(from: src[0], count: n)
+            } else {
+                let g = 1 / Float(ch)
+                for i in 0..<n {
+                    var acc: Float = 0
+                    for c in 0..<ch { acc += src[c][i] }
+                    d[i] = acc * g
+                }
+            }
+            input = m
+        }
+        let cap = AVAudioFrameCount(Double(input.frameLength) * 16000 / input.format.sampleRate) + 64
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return }
         var fed = false
         var err: NSError?
         conv.convert(to: out, error: &err) { _, status in
             if fed { status.pointee = .noDataNow; return nil }
-            fed = true; status.pointee = .haveData; return buf
+            fed = true; status.pointee = .haveData; return input
         }
         let n = Int(out.frameLength)
-        guard n > 0, let p = out.floatChannelData?[0] else { return }
+        guard err == nil, n > 0, let p = out.floatChannelData?[0] else { return }
         var sum: Float = 0
         for i in 0..<n { sum += p[i] * p[i] }
         let rms = sqrt(sum / Float(n))
+        let limit = Int(maxSeconds * 16000)
+        var hitLimit = false
         lock.lock()
-        samples.append(contentsOf: UnsafeBufferPointer(start: p, count: n))
-        if rms > peak { peak = rms }
+        if accepting && sid == session {
+            let room = max(0, limit - samples.count)
+            samples.append(contentsOf: UnsafeBufferPointer(start: p, count: min(n, room)))
+            if rms > peak { peak = rms }
+            if samples.count >= limit { accepting = false; hitLimit = true }
+        }
         lock.unlock()
         onLevel?(rms)
+        if hitLimit {
+            q.async { [weak self] in self?.stopIO() }                // cierra el micro aunque nadie suelte la tecla
+            DispatchQueue.main.async { [weak self] in self?.onLimit?() }
+        }
     }
 
+    /// Para de grabar y devuelve el audio (16 kHz mono). No bloquea: el micro se cierra en segundo plano.
     func stop() -> (samples: [Float], peak: Float) {
-        if running, let e = engine {
-            e.inputNode.removeTap(onBus: 0)
-            e.stop()
-            running = false
-        }
-        lock.lock(); defer { lock.unlock() }
-        return (samples, peak)
+        lock.lock()
+        accepting = false
+        session += 1                                                // descarta buffers que lleguen tarde
+        let out = (samples, peak)
+        samples.removeAll(keepingCapacity: false)                   // devuelve la RAM
+        peak = 0
+        lock.unlock()
+        q.async { [weak self] in self?.stopIO() }
+        return out
     }
 }
 

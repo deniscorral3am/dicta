@@ -20,7 +20,9 @@ final class PillView: NSView {
     func push(_ l: Float) { levels.removeFirst(); levels.append(l) }
 
     var animating: Bool {
-        abs(expand - target) > 0.005 || abs(appear - appearTarget) > 0.005 || abs(hover - hoverTarget) > 0.005 || mode != .idle
+        abs(expand - target) > 0.005 || abs(appear - appearTarget) > 0.005 || abs(hover - hoverTarget) > 0.005
+            || mode == .hold || mode == .handsFree || mode == .working
+            || levels.contains { $0 > 0.001 }
     }
 
     func tick(_ dt: CGFloat) {
@@ -29,7 +31,7 @@ final class PillView: NSView {
         expand += (target - expand) * k
         appear += (appearTarget - appear) * min(1, dt * 10)
         hover += (hoverTarget - hover) * k
-        switch mode { case .hold, .handsFree: break; default: levels = levels.map { $0 * 0.85 } }
+        switch mode { case .hold, .handsFree: break; default: levels = levels.map { $0 * 0.85 < 0.001 ? 0 : $0 * 0.85 } }
         needsDisplay = true
     }
 
@@ -66,7 +68,7 @@ final class PillView: NSView {
             // reposo: 3 puntitos que respiran = Dicta activado
             let a0 = appear * (1 - expand / 0.55)
             for i in 0..<3 {
-                let a = (0.5 + 0.4 * (0.5 + 0.5 * sin(phase * 0.6 - CGFloat(i) * 0.8))) * a0
+                let a = 0.75 * a0
                 NSColor(white: 1, alpha: a).setFill()
                 let d = (3 + hover) * s
                 let x = r.midX - 8 * s + CGFloat(i) * 8 * s
@@ -156,8 +158,14 @@ final class PillView: NSView {
     var onHover: (() -> Void)?
 }
 
+/// Panel que nunca se convierte en ventana activa: no roba el foco ni el cursor de texto.
+final class BubblePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 final class Overlay {
-    let panel: NSPanel
+    let panel: BubblePanel
     let view = PillView(frame: NSRect(x: 0, y: 0, width: 260, height: 56))
     private var timer: Timer?
     private var fps: Double = 0
@@ -166,7 +174,7 @@ final class Overlay {
     var enabled = true
 
     init() {
-        panel = NSPanel(contentRect: view.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = BubblePanel(contentRect: view.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -174,11 +182,19 @@ final class Overlay {
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.becomesKeyOnlyIfNeeded = true
+        panel.isFloatingPanel = true
+        panel.animationBehavior = .none
+        panel.isExcludedFromWindowsMenu = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = view
         view.onDragEnd = { [weak self] in self?.saveCustomPosition() }
         view.onHover = { [weak self] in self?.ensureTimer() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.place() }
+        // la burbuja en reposo sigue a la pantalla donde trabajas (solo eventos, nada de sondeo)
+        let wc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            wc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.followScreen() }
+        }
         applySettings()
     }
 
@@ -188,17 +204,24 @@ final class Overlay {
         let size = NSSize(width: 300 * sc, height: 56 * sc)
         if panel.frame.size != size { panel.setContentSize(size); view.frame = NSRect(origin: .zero, size: size) }
         view.draggable = true
-        panel.ignoresMouseEvents = false
         place()
         if view.mode == .idle { show(.idle) }
     }
 
+    /// Pantalla donde está el ratón (= donde estás trabajando). NSScreen.main es la de la ventana activa.
     private func screenForBubble() -> NSScreen {
         let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first!
+    }
+
+    private func followScreen() {
+        guard view.mode == .idle, panel.isVisible, view.expand < 0.05 else { return }
+        let s = screenForBubble()
+        if panel.screen != s { place() }
     }
 
     func place() {
+        guard !NSScreen.screens.isEmpty else { return }
         let vf = screenForBubble().visibleFrame
         let sz = panel.frame.size
         let sc = view.scale
@@ -219,7 +242,7 @@ final class Overlay {
     }
 
     private func saveCustomPosition() {
-        let vf = screenForBubble().visibleFrame
+        let vf = (panel.screen ?? screenForBubble()).visibleFrame
         let f = panel.frame
         D.set(max(0, min(1, (f.midX - vf.minX) / vf.width)), forKey: K.bubbleFX)
         D.set(max(0, min(1, (f.midY - vf.minY) / vf.height)), forKey: K.bubbleFY)
@@ -227,13 +250,20 @@ final class Overlay {
     }
 
     private func ensureTimer() {
-        let want: Double = view.animating ? 60 : (view.appear > 0.01 ? 12 : 0)
-        if want == 0 {
+        let visible = view.appear > 0.01 || view.appearTarget > 0.01
+        let want: Double = (visible && view.animating) ? 60 : 0
+        if !visible {
             timer?.invalidate(); timer = nil; fps = 0
-            panel.orderOut(nil)
+            if panel.isVisible { panel.orderOut(nil) }
             return
         }
-        panel.orderFrontRegardless()
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        if want == 0 {
+            // quieta: último fotograma pintado y ningún timer (CPU 0 %)
+            timer?.invalidate(); timer = nil; fps = 0
+            view.needsDisplay = true
+            return
+        }
         if timer != nil && fps == want { return }
         timer?.invalidate()
         fps = want
@@ -257,6 +287,10 @@ final class Overlay {
         view.target = mode == .idle ? 0 : 1
         if mode != .idle { view.hoverTarget = 0 }
         view.appearTarget = mode == .idle ? ((enabled && D.bool(forKey: K.bubbleIdle)) ? 1 : 0) : 1
+        switch mode {
+        case .working, .message: panel.ignoresMouseEvents = true      // no tapa clics mientras pega el texto
+        default: panel.ignoresMouseEvents = false
+        }
         ensureTimer()
     }
 

@@ -11,6 +11,8 @@ enum K {
     static let smartSpacing = "smartSpacing", dropPeriod = "dropPeriod", voiceCmds = "voiceCmds"
     static let autostart = "autostart", firstRun = "firstRunDone"
     static let words = "statWords", count = "statCount", secs = "statSecs"
+    /// Privacidad: guardar o no lo dictado, y cuántos días conservarlo (0 = sin límite de días).
+    static let saveHistory = "saveHistory", historyDays = "historyDays"
 }
 
 let D = UserDefaults.standard
@@ -22,6 +24,7 @@ func registerDefaults() {
         K.bubblePos: "bottom", K.bubbleFX: 0.5, K.bubbleFY: 0.03, K.bubbleIdle: true,
         K.bubbleScale: 1.0, K.clickBubble: true,
         K.smartSpacing: true, K.dropPeriod: false, K.voiceCmds: true, K.autostart: true,
+        K.saveHistory: true, K.historyDays: 90,
     ])
 }
 
@@ -35,24 +38,49 @@ let historyFile = supportDir.appendingPathComponent("historial.json")
 let serverLog = supportDir.appendingPathComponent("servidor.log")
 let modelsDir = home.appendingPathComponent(".cache/whisper")
 let launchAgent = home.appendingPathComponent("Library/LaunchAgents/com.nix.dicta.plist")
+/// Puerto preferido. El motor arranca en un puerto libre al azar de 127.0.0.1 (ver Server.swift);
+/// esta constante solo queda por compatibilidad.
 let PORT = 8178
+
+/// Escribe de forma atómica y deja el archivo solo legible por el usuario (0600).
+@discardableResult
+func writePrivate(_ data: Data, to url: URL) -> Bool {
+    do {
+        try data.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
+    } catch { return false }
+}
+
+/// Carpeta de datos 0700 y todo lo que hay dentro 0600 (lo dictado es privado).
+func lockDownSupportDir() {
+    let fm = FileManager.default
+    try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDir.path)
+    for f in (try? fm.contentsOfDirectory(atPath: supportDir.path)) ?? [] {
+        let p = supportDir.appendingPathComponent(f).path
+        var dir: ObjCBool = false
+        if fm.fileExists(atPath: p, isDirectory: &dir), !dir.boolValue {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: p)
+        }
+    }
+}
 
 func ensureFiles() {
     let fm = FileManager.default
-    try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
     if !fm.fileExists(atPath: vocabFile.path) {
-        try? "Setty, Sell Your AI, AXIS, n8n, Claude, Claude Code, Zernio, Open Reply, Evolution, Easypanel, closer, setter, leads, reels, onboarding"
-            .write(to: vocabFile, atomically: true, encoding: .utf8)
+        writePrivate(Data("Claude, ChatGPT, WhatsApp, Instagram, YouTube, Google, email, online".utf8), to: vocabFile)
     }
     if !fm.fileExists(atPath: replFile.path) {
-        try? """
+        writePrivate(Data("""
         # Una línea por reemplazo:  lo que entiende → lo que quieres que escriba
         # Ejemplos:
-        # cell your ai → Sell Your AI
+        # chat gepeté → ChatGPT
         # mi correo → hola@ejemplo.com
-        """.write(to: replFile, atomically: true, encoding: .utf8)
+        """.utf8), to: replFile)
     }
+    lockDownSupportDir()
 }
 
 // MARK: - Modelos
@@ -60,21 +88,75 @@ func ensureFiles() {
 struct ModelInfo: Identifiable {
     var id: String { file }
     let file: String, name: String, detail: String, url: String
+    /// Tamaño exacto en bytes del archivo publicado (0 = desconocido).
+    var bytes: Int64 = 0
 }
 
 let knownModels: [ModelInfo] = [
     ModelInfo(file: "ggml-large-v3-turbo-q5_0.bin", name: "Turbo", detail: "Recomendado · muy preciso y rápido · 570 MB",
-              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"),
+              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", bytes: 574_041_195),
     ModelInfo(file: "ggml-large-v3-turbo-q8_0.bin", name: "Turbo máxima calidad", detail: "Un poco más preciso, más memoria · 875 MB",
-              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin"),
+              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin", bytes: 874_188_075),
     ModelInfo(file: "ggml-small.bin", name: "Ligero", detail: "Menos memoria, menos preciso · 490 MB",
-              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"),
+              url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin", bytes: 487_601_967),
 ]
 
 func modelPath(_ file: String) -> String? {
     for d in [modelsDir, supportDir] {
         let p = d.appendingPathComponent(file).path
         if FileManager.default.fileExists(atPath: p) { return p }
+    }
+    return nil
+}
+
+/// Comprobación barata de que un modelo no está truncado ni es otra cosa:
+/// cabecera GGML ("lmgg") y, si es uno de los conocidos, el tamaño exacto.
+func modelLooksValid(_ path: String) -> Bool {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+    defer { try? fh.close() }
+    let magic = (try? fh.read(upToCount: 4)) ?? Data()
+    guard magic == Data([0x6c, 0x6d, 0x67, 0x67]) else { return false }
+    let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+    if let m = knownModels.first(where: { $0.file == (path as NSString).lastPathComponent }), m.bytes > 0 {
+        return size == m.bytes
+    }
+    return size > 10_000_000
+}
+
+/// Solo se descargan modelos por HTTPS desde huggingface.co.
+func isTrustedModelURL(_ u: URL?) -> Bool {
+    guard let u = u, u.scheme?.lowercased() == "https", let h = u.host?.lowercased() else { return false }
+    return h == "huggingface.co"
+}
+
+/// Para el descargador: mueve lo descargado a `<modelo>.part`, comprueba tamaño y cabecera y,
+/// solo si está bien, lo renombra al nombre final. Nunca se ejecuta nada descargado.
+/// Devuelve nil si todo fue bien o un mensaje de error en castellano.
+func installDownloadedModel(_ file: String, from tmp: URL) -> String? {
+    let fm = FileManager.default
+    guard let m = knownModels.first(where: { $0.file == file }) else { return "Modelo desconocido" }
+    try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+    let part = modelsDir.appendingPathComponent(file + ".part")
+    let dest = modelsDir.appendingPathComponent(file)
+    try? fm.removeItem(at: part)
+    do { try fm.moveItem(at: tmp, to: part) } catch { return "No pude guardar el modelo descargado" }
+    let size = (try? fm.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? 0
+    if m.bytes > 0 && size != m.bytes {
+        try? fm.removeItem(at: part)
+        return "La descarga llegó incompleta (\(size / 1_048_576) de \(m.bytes / 1_048_576) MB). Vuelve a intentarlo."
+    }
+    let fh = FileHandle(forReadingAtPath: part.path)
+    let magic = (try? fh?.read(upToCount: 4)) ?? nil
+    try? fh?.close()
+    guard magic == Data([0x6c, 0x6d, 0x67, 0x67]), size > 10_000_000 else {
+        try? fm.removeItem(at: part)
+        return "El archivo descargado no es un modelo válido"
+    }
+    try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: part.path)
+    if fm.fileExists(atPath: dest.path) {
+        do { _ = try fm.replaceItemAt(dest, withItemAt: part) } catch { try? fm.removeItem(at: part); return "No pude reemplazar el modelo" }
+    } else {
+        do { try fm.moveItem(at: part, to: dest) } catch { try? fm.removeItem(at: part); return "No pude guardar el modelo" }
     }
     return nil
 }
@@ -102,21 +184,54 @@ struct Entry: Codable, Identifiable, Hashable {
 }
 
 final class History: ObservableObject {
+    static let maxItems = 500
+    static let maxFileBytes = 5 * 1_048_576
     @Published var items: [Entry] = []
+    private let io = DispatchQueue(label: "dicta.history", qos: .utility)   // en serie: nunca se pisan dos guardados
+
     init() {
-        if let d = try? Data(contentsOf: historyFile), let it = try? JSONDecoder().decode([Entry].self, from: d) { items = it }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: historyFile.path) else { return }
+        let size = (try? fm.attributesOfItem(atPath: historyFile.path)[.size] as? Int) ?? 0
+        if size <= History.maxFileBytes, let d = try? Data(contentsOf: historyFile),
+           let it = try? JSONDecoder().decode([Entry].self, from: d) {
+            items = it
+            if prune() { save() }
+        } else {
+            // JSON dañado o desmesurado: se aparta (no se borra) y se empieza de cero sin cerrar la app.
+            let bad = supportDir.appendingPathComponent("historial.danado-\(Int(Date().timeIntervalSince1970)).json")
+            try? fm.moveItem(at: historyFile, to: bad)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bad.path)
+        }
     }
+
     func add(_ e: Entry) {
+        guard D.bool(forKey: K.saveHistory) else { return }
         items.insert(e, at: 0)
-        if items.count > 500 { items.removeLast(items.count - 500) }
+        prune()
         save()
     }
     func clear() { items.removeAll(); save() }
     func remove(_ e: Entry) { items.removeAll { $0.id == e.id }; save() }
+
+    /// Aplica los límites (500 entradas y los días configurados). Devuelve true si quitó algo.
+    @discardableResult
+    func prune() -> Bool {
+        let n = items.count
+        let days = D.integer(forKey: K.historyDays)
+        if days > 0 {
+            let limit = Date().addingTimeInterval(-Double(days) * 86_400)
+            items.removeAll { $0.date < limit }
+        }
+        if items.count > History.maxItems { items.removeLast(items.count - History.maxItems) }
+        return items.count != n
+    }
+
     private func save() {
         let snap = items
-        DispatchQueue.global(qos: .utility).async {
-            if let d = try? JSONEncoder().encode(snap) { try? d.write(to: historyFile, options: .atomic) }
+        io.async {
+            if snap.isEmpty { try? FileManager.default.removeItem(at: historyFile); return }
+            if let d = try? JSONEncoder().encode(snap) { writePrivate(d, to: historyFile) }
         }
     }
 }
@@ -164,9 +279,11 @@ func fnUsageOK() -> Bool {
     return v == 0
 }
 
+/// Igual que `defaults write com.apple.HIToolbox AppleFnUsageType -int 0`, pero sin lanzar
+/// un proceso ni bloquear el hilo principal esperando a que termine.
 func fixFnUsage() {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-    p.arguments = ["write", "com.apple.HIToolbox", "AppleFnUsageType", "-int", "0"]
-    try? p.run(); p.waitUntilExit()
+    let domain = "com.apple.HIToolbox" as CFString
+    CFPreferencesSetValue("AppleFnUsageType" as CFString, 0 as CFNumber, domain,
+                          kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
 }

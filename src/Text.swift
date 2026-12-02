@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import Carbon
 
 // MARK: - Limpieza del texto
 
@@ -84,12 +85,15 @@ func clean(_ raw: String) -> String {
 // MARK: - Espaciado inteligente (mira qué hay antes del cursor)
 
 /// Los 2 caracteres antes del cursor en la app activa. nil si la app no lo permite.
+/// Se puede llamar desde cualquier hilo (main.swift lo llama fuera del principal).
 func textBeforeCursor() -> String? {
     let sys = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(sys, 0.25)   // una app colgada no nos tiene esperando 6 s
     var focused: CFTypeRef?
     guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
           let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
     let el = f as! AXUIElement
+    AXUIElementSetMessagingTimeout(el, 0.25)
     var rangeRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
           let rr = rangeRef, CFGetTypeID(rr) == AXValueGetTypeID() else { return nil }
@@ -135,29 +139,132 @@ func smartJoin(_ text: String, before: String?) -> String {
 
 // MARK: - Pegado (respeta lo que tenías copiado)
 
-func paste(_ text: String) {
-    let pb = NSPasteboard.general
-    let saved: [NSPasteboardItem] = (pb.pasteboardItems ?? []).compactMap { item in
+/// Marca que llevan los eventos de teclado que fabrica Dicta: el tap los ignora
+/// (si no, el ⌘V sintético cancelaría un dictado que acabas de empezar).
+let dictaSyntheticMark: Int64 = 0x4449_4354   // "DICT"
+
+enum PasteResult { case pasted, secureField }
+
+/// Lo que había en tu portapapeles antes del primer pegado aún sin restaurar.
+/// Si dos dictados se pegan seguidos, el segundo no "guarda" el texto del primero como si fuera tuyo.
+private var pendingSaved: [NSPasteboardItem]?
+private var pendingChange = -1
+private var pasteGeneration = 0
+
+private func snapshot(_ pb: NSPasteboard) -> [NSPasteboardItem] {
+    (pb.pasteboardItems ?? []).compactMap { item in
         let copy = NSPasteboardItem()
         var any = false
         for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t); any = true } }
         return any ? copy : nil
     }
+}
+
+/// ¿El foco está en un campo de contraseña?
+/// OJO: no se mira IsSecureEventInputEnabled() global: 1Password, la entrada segura del Terminal y otras apps
+/// la dejan activa y Dicta no pegaría nunca. Solo cuenta el elemento enfocado.
+func secureInputActive() -> Bool {
+    let sys = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(sys, 0.2)
+    var focused: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+          let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() else { return false }
+    let el = f as! AXUIElement
+    AXUIElementSetMessagingTimeout(el, 0.2)
+    let secure = kAXSecureTextFieldSubrole as String
+    var sub: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &sub) == .success,
+       let s = sub as? String, s == secure { return true }
+    var role: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .success,
+       let r = role as? String, r == secure { return true }     // algunas apps lo ponen como rol
+    return false
+}
+
+/// Tecla que escribe `ch` con ⌘ pulsado en la distribución actual (AZERTY, Dvorak, Dvorak-QWERTY⌘, ruso…).
+/// Debe llamarse en el hilo principal (Text Input Sources).
+func keyCode(for ch: Character) -> CGKeyCode? {
+    let target = String(ch).lowercased()
+    func search(_ srcU: Unmanaged<TISInputSource>?) -> CGKeyCode? {
+        guard let src = srcU?.takeRetainedValue(),
+              let ptr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        let kbType = UInt32(LMGetKbdType())
+        // Primero con ⌘ (así funcionan las distribuciones "… - QWERTY ⌘"), luego sin modificadores.
+        for mods in [UInt32((cmdKey >> 8) & 0xFF), 0] {
+            for code in 0..<128 {
+                var dead: UInt32 = 0
+                var len = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                let st = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), mods, kbType,
+                                        OptionBits(1 << kUCKeyTranslateNoDeadKeysBit), &dead, 4, &len, &chars)
+                if st == noErr, len == 1, String(utf16CodeUnits: chars, count: 1).lowercased() == target {
+                    return CGKeyCode(code)
+                }
+            }
+        }
+        return nil
+    }
+    return search(TISCopyCurrentKeyboardLayoutInputSource()) ?? search(TISCopyCurrentASCIICapableKeyboardLayoutInputSource())
+}
+
+/// Pega `text` donde esté el cursor con un ⌘V sintético y luego te devuelve tu portapapeles.
+/// En campos de contraseña no pega: deja el texto copiado (oculto a los gestores de portapapeles).
+@discardableResult
+func paste(_ text: String) -> PasteResult {
+    let pb = NSPasteboard.general
+    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    if secureInputActive() {
+        // No escribimos nada en un campo seguro. Si ya teníamos tu portapapeles guardado, se da por perdido
+        // el restaurado (lo nuevo que copias ahora manda).
+        pasteGeneration += 1
+        pendingSaved = nil; pendingChange = -1
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        pb.setData(Data(), forType: transient)
+        pb.setData(Data(), forType: concealed)
+        return .secureField
+    }
+
+    // Tu portapapeles: si aún hay un restaurado pendiente y nadie ha copiado nada, el bueno es ese.
+    let saved: [NSPasteboardItem]
+    if let p = pendingSaved, pb.changeCount == pendingChange { saved = p } else { saved = snapshot(pb) }
+
     pb.clearContents()
     pb.setString(text, forType: .string)
     // marca para gestores de portapapeles: no guardar en su historial
-    pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    pb.setData(Data(), forType: transient)
     let changeAfterSet = pb.changeCount
+    pendingSaved = saved; pendingChange = changeAfterSet
+    pasteGeneration += 1
+    let gen = pasteGeneration
 
-    let src = CGEventSource(stateID: .combinedSessionState)
-    let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)
-    let up = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
-    down?.flags = .maskCommand; up?.flags = .maskCommand
-    down?.post(tap: .cghidEventTap); up?.post(tap: .cghidEventTap)
+    // Fuente privada + flags SOLO ⌘: si Fn u Opción siguen pulsadas físicamente no se cuelan
+    // y el ⌘V no se convierte en otro atajo. Se publica a nivel de sesión (no HID) para que el
+    // sistema no le sume el estado real de las modificadoras.
+    let v = keyCode(for: "v") ?? 9
+    let src = CGEventSource(stateID: .privateState)
+    if let down = CGEvent(keyboardEventSource: src, virtualKey: v, keyDown: true),
+       let up = CGEvent(keyboardEventSource: src, virtualKey: v, keyDown: false) {
+        for e in [down, up] {
+            e.flags = .maskCommand
+            e.setIntegerValueField(.eventSourceUserData, value: dictaSyntheticMark)
+        }
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+    }
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+    // Hay apps lentas (Electron, Java) que leen el portapapeles tarde: margen de 0,8 s.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        guard gen == pasteGeneration else { return }              // otro pegado posterior se encarga
+        pendingSaved = nil; pendingChange = -1
         guard pb.changeCount == changeAfterSet else { return }   // el usuario copió algo entretanto
         pb.clearContents()
         if !saved.isEmpty { pb.writeObjects(saved) }
     }
+    return .pasted
 }
