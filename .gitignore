@@ -3,3 +3,4 @@ build-cache/
 src-v1/
 *.zip
 .DS_Store
+paquete/
