@@ -8,14 +8,17 @@ import ApplicationServices
 /// `handler` es inmutable. Así el hilo del tap nunca lee estado de App (sin carreras).
 final class KeyTap {
     var port: CFMachPort?
-    let handler: (CGEventType, Int64, CGEventFlags) -> Void
-    init(_ h: @escaping (CGEventType, Int64, CGEventFlags) -> Void) { handler = h }
+    let handler: (CGEventType, Int64, CGEventFlags, TimeInterval) -> Void
+    init(_ h: @escaping (CGEventType, Int64, CGEventFlags, TimeInterval) -> Void) { handler = h }
 }
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     enum St { case idle, holding, tapWait, handsFree }
     var st: St = .idle
-    var downAt = Date()
+    var downAt: TimeInterval = 0
+    var upAt: TimeInterval = 0
+    static let maxTap = 0.40     // pulsación corta (s)
+    static let maxGap = 0.50     // hueco entre los dos toques (s)
     var ignoreNextUp = false
     var tapTimer: Timer?
     var busy = 0
@@ -70,6 +73,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // El micro arranca en segundo plano: si falla, llega aquí (hilo principal) y se vuelve a reposo.
         rec.onError = { [weak self] msg in
             guard let s = self else { return }
+            keyLog("error micro: \(msg)")
             if s.st != .idle { s.cancel(silent: true) }
             s.overlay.flash(msg, seconds: 2.5)
         }
@@ -152,7 +156,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func installTap() {
         dispatchPrecondition(condition: .onQueue(.main))
         guard tapBox == nil else { return }
-        let box = KeyTap { [weak self] type, kc, flags in self?.handle(type, kc, flags) }
+        let box = KeyTap { [weak self] type, kc, flags, t in self?.handle(type, kc, flags, t) }
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
         // El callback NO toca nada de App: solo lee el evento y lo manda al hilo principal.
         let cb: CGEventTapCallBack = { _, type, event, refcon in
@@ -170,7 +174,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let kc = event.getIntegerValueField(.keyboardEventKeycode)
             let f = event.flags
             let handler = box.handler
-            DispatchQueue.main.async { handler(type, kc, f) }
+            let t = ProcessInfo.processInfo.systemUptime   // hora REAL de la tecla, no la de proceso
+            DispatchQueue.main.async { handler(type, kc, f, t) }
             return Unmanaged.passUnretained(event)
         }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
@@ -245,42 +250,45 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) }
     }
 
-    private func handle(_ type: CGEventType, _ kc: Int64, _ f: CGEventFlags) {
+    private func handle(_ type: CGEventType, _ kc: Int64, _ f: CGEventFlags, _ t: TimeInterval) {
         if type == .flagsChanged {
             switch (hotkey, kc) {
-            case ("fn", 63): key(f.contains(.maskSecondaryFn))
-            case ("ropt", 61): key(f.contains(.maskAlternate))
-            case ("rcmd", 54): key(f.contains(.maskCommand))
-            case ("rctrl", 62): key(f.contains(.maskControl))
+            case ("fn", 63): key(f.contains(.maskSecondaryFn), at: t)
+            case ("ropt", 61): key(f.contains(.maskAlternate), at: t)
+            case ("rcmd", 54): key(f.contains(.maskCommand), at: t)
+            case ("rctrl", 62): key(f.contains(.maskControl), at: t)
             default:
                 // otra modificadora mientras mantienes = es un atajo, no un dictado
                 if st == .holding && hotkey != "fn" { cancel(silent: true) }
             }
         } else if type == .keyDown {
             if kc == 53, st != .idle { cancel(); return }                     // Esc
+            if kc == 179 || kc == 63 { return }   // la propia tecla 🌐/Fn (el Mac la manda al soltar Fn): no es un atajo
             if st == .holding || st == .tapWait { cancel(silent: true) }      // Fn+tecla = atajo
         }
     }
 
-    func key(_ down: Bool) {
+    func key(_ down: Bool, at t: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         // Dos "pulsada" seguidas = se perdió la suelta (p. ej. con entrada segura activa el sistema
         // no nos la manda). Se trata como pulsación nueva para que la tecla no se quede "muerta".
         if down && keyIsDown && st == .idle { keyIsDown = false }
         if down == keyIsDown { return }
         keyIsDown = down
         guard enabled else { return }
-        down ? keyDown() : keyUp()
+        keyLog("\(down ? "baja" : "sube") st=\(st)")
+        down ? keyDown(at: t) : keyUp(at: t)
     }
 
-    func keyDown() {
+    func keyDown(at t: TimeInterval) {
         switch st {
         case .idle:
             guard startRecording() else { return }
-            st = .holding; downAt = Date()
+            st = .holding; downAt = t
         case .tapWait:
             tapTimer?.invalidate(); tapTimer = nil
             st = .handsFree; ignoreNextUp = true
             overlay.show(.handsFree)
+            keyLog("manos libres ON (hueco \(String(format: "%.2f", t - upAt)) s)")
         case .handsFree:
             ignoreNextUp = true
             finish()
@@ -288,15 +296,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func keyUp() {
+    func keyUp(at t: TimeInterval) {
         if ignoreNextUp { ignoreNextUp = false; return }
         guard st == .holding else { return }
-        if Date().timeIntervalSince(downAt) < 0.28 {
-            st = .tapWait
-            tapTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+        let held = t - downAt
+        if held < App.maxTap {
+            st = .tapWait; upAt = t
+            keyLog("toque corto \(String(format: "%.2f", held)) s, espero el 2.º")
+            // el plazo cuenta desde la suelta REAL (aunque el hilo principal vaya con retraso)
+            let wait = max(0.05, App.maxGap - (ProcessInfo.processInfo.systemUptime - t))
+            tapTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
                 guard let s = self, s.st == .tapWait else { return }
+                keyLog("no llegó el 2.º toque, cancelo")
                 s.cancel(silent: true)
             }
+            RunLoop.main.add(tapTimer!, forMode: .common)
         } else {
             finish()
         }
@@ -557,3 +571,13 @@ let delegate = App()
 nsapp.delegate = delegate
 nsapp.setActivationPolicy(.accessory)
 nsapp.run()
+
+/// Registro de la tecla (para depurar el manos libres). Se queda en las últimas ~300 líneas.
+func keyLog(_ msg: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Dicta/teclas.log")
+    let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
+    var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    lines.append("\(f.string(from: Date())) \(msg)")
+    if lines.count > 300 { lines.removeFirst(lines.count - 300) }
+    try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+}

@@ -141,21 +141,11 @@ final class PillView: NSView {
     override func mouseUp(with e: NSEvent) {
         if dragged { NSCursor.arrow.set(); onDragEnd?() } else { onClick?() }
         dragStart = nil
+        onRelease?()
     }
+    var onRelease: (() -> Void)?
 
-    private var tracking: NSTrackingArea?
-    override func updateTrackingAreas() {
-        if let t = tracking { removeTrackingArea(t) }
-        let t = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(t); tracking = t
-    }
-    override func mouseMoved(with e: NSEvent) {
-        let p = convert(e.locationInWindow, from: nil)
-        hoverTarget = (pillRect.insetBy(dx: -6, dy: -6).contains(p) && mode == .idle) ? 1 : 0
-        onHover?()
-    }
-    override func mouseExited(with e: NSEvent) { hoverTarget = 0; onHover?() }
-    var onHover: (() -> Void)?
+    var pressed: Bool { dragStart != nil }
 }
 
 /// Panel que nunca se convierte en ventana activa: no roba el foco ni el cursor de texto.
@@ -188,7 +178,13 @@ final class Overlay {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = view
         view.onDragEnd = { [weak self] in self?.saveCustomPosition() }
-        view.onHover = { [weak self] in self?.ensureTimer() }
+        view.onRelease = { [weak self] in self?.updateMouse() }
+        panel.ignoresMouseEvents = true
+        // La ventana es más grande que la píldora: por defecto deja pasar TODOS los clics
+        // y solo los captura cuando el ratón está encima de la píldora.
+        let handler: (NSEvent) -> Void = { [weak self] _ in self?.updateMouse() }
+        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: handler)
+        NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { e in handler(e); return e }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.place() }
         // la burbuja en reposo sigue a la pantalla donde trabajas (solo eventos, nada de sondeo)
         let wc = NSWorkspace.shared.notificationCenter
@@ -239,6 +235,22 @@ final class Overlay {
         c.x = min(max(c.x, vf.minX + 40), vf.maxX - 40)
         c.y = min(max(c.y, vf.minY + 12), vf.maxY - 12)
         panel.setFrameOrigin(NSPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2))
+        updateMouse()
+    }
+
+    /// ¿El ratón está encima de la píldora? Solo entonces la ventana acepta clics; fuera, pasan a lo de detrás.
+    private func updateMouse() {
+        if view.pressed { return }   // arrastrando: no tocar
+        var inside = false
+        let clickable: Bool
+        switch view.mode { case .working, .message: clickable = false; default: clickable = true }
+        if clickable, panel.isVisible, view.appear > 0.3, view.pillRect != .zero {
+            let r = panel.convertToScreen(view.convert(view.pillRect.insetBy(dx: -4, dy: -4), to: nil))
+            inside = r.contains(NSEvent.mouseLocation)
+        }
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        let h: CGFloat = (inside && view.mode == .idle) ? 1 : 0
+        if view.hoverTarget != h { view.hoverTarget = h; ensureTimer() }
     }
 
     private func saveCustomPosition() {
@@ -287,11 +299,8 @@ final class Overlay {
         view.target = mode == .idle ? 0 : 1
         if mode != .idle { view.hoverTarget = 0 }
         view.appearTarget = mode == .idle ? ((enabled && D.bool(forKey: K.bubbleIdle)) ? 1 : 0) : 1
-        switch mode {
-        case .working, .message: panel.ignoresMouseEvents = true      // no tapa clics mientras pega el texto
-        default: panel.ignoresMouseEvents = false
-        }
         ensureTimer()
+        updateMouse()
     }
 
     func hide() { show(.idle) }
